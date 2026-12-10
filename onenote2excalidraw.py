@@ -26,6 +26,8 @@ except ImportError:
 TS = int(time.time() * 1000)
 NANOID8 = "1234567890abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 FONT_PATHS = [
+    "C:/Windows/Fonts/arial.ttf",
+    "C:/Windows/Fonts/calibri.ttf",
     "/System/Library/Fonts/Supplemental/Arial.ttf",
     "/System/Library/Fonts/Helvetica.ttc",
     "/System/Library/Fonts/Supplemental/Helvetica Neue.ttf",
@@ -147,7 +149,8 @@ def parse_path(d):
     stream = []
     for cmd, num in re.findall(r"([A-Za-z])|(-?(?:\d+\.?\d*|\.\d+))", d):
         stream.append(cmd if cmd else float(num))
-    pts, i, cmd, cx, cy = [], 0, None, 0.0, 0.0
+    subpaths, pts, i, cmd, cx, cy = [], [], 0, None, 0.0, 0.0
+    sx, sy = 0.0, 0.0
     n = len(stream)
 
     def take_pair(idx):
@@ -161,13 +164,20 @@ def parse_path(d):
             cmd = t
             i += 1
             if cmd in ("M", "m"):
+                if pts:
+                    subpaths.append(pts)
+                    pts = []
                 a, b, i = take_pair(i)
                 if a is not None:
                     if cmd == "M":
                         cx, cy = a, b
                     else:
                         cx, cy = cx + a, cy + b
+                    sx, sy = cx, cy
                     pts.append((cx, cy))
+            elif cmd in ("Z", "z"):
+                if pts:
+                    pts.append((sx, sy))
             continue
         if cmd in ("l", "L", "M"):
             a, b, i = take_pair(i)
@@ -184,7 +194,9 @@ def parse_path(d):
                 pts.append((cx, cy))
         else:
             i += 1
-    return pts
+    if pts:
+        subpaths.append(pts)
+    return subpaths
 
 
 def compress_block(payload):
@@ -211,6 +223,7 @@ class Converter:
         self.embedded_links = {}
         self.warnings = []
         self.processed = set()
+        self.processed_svgs = set()
         self.used_ids = set()
         self.img_cache = {}
         self.markers = self._css_markers()
@@ -280,30 +293,118 @@ class Converter:
     def emit_text(self, x, y, text, pt, color, max_w, family=2):
         size = max(8, int(round(pt2px(pt) * 0.88)))
         lines = wrap(text, max_w, size)
-        w = max(measure(l, size) for l in lines) * 1.15 + 8
+        if len(lines) > 1:
+            w = max(max_w, max(measure(l, size) for l in lines) + 8)
+        else:
+            w = measure(lines[0], size) * 1.1 + 8
         h = len(lines) * size * 1.25
         el = base_el("text", x, y, w, h, el_id=nid8(self.used_ids))
         el.update({
             "strokeColor": color, "fontSize": size, "fontFamily": family,
-            "text": "\n".join(lines), "rawText": "\n".join(lines),
-            "originalText": "\n".join(lines), "textAlign": "left",
+            "text": "\n".join(lines), "rawText": text,
+            "originalText": text, "textAlign": "left",
             "verticalAlign": "top", "containerId": None, "lineHeight": 1.25,
-            "autoResize": False, "roundness": None,
+            "autoResize": len(lines) == 1, "roundness": None,
         })
         self.elements.append(el)
         return h
 
+    def emit_ink_flow(self, x, y, nodes, max_w, default_pt=11.0):
+        lines = []
+        cur_line = []
+        cur_x = x
+
+        def flush_line(allow_empty=False):
+            nonlocal cur_line, cur_x
+            if cur_line or allow_empty:
+                lines.append(cur_line)
+                cur_line = []
+            cur_x = x
+
+        for node in nodes:
+            if isinstance(node, Tag) and (
+                node.name == "br"
+                or (node.name == "span" and "ink-linebreak" in (node.get("class") or []))
+            ):
+                flush_line(allow_empty=True)
+                continue
+            if isinstance(node, Tag) and node.name == "span":
+                cls = node.get("class") or []
+                st = parse_style(node.get("style"))
+                if "ink-text" in cls:
+                    w = px(st.get("width"), 0)
+                    h = px(st.get("height"), 0)
+                    cur_line.append(("ink", cur_x, w, h, node))
+                    cur_x += w
+                    continue
+                if "ink-space" in cls:
+                    w = px(st.get("width"), 0) + px(st.get("padding-left"), 0) + px(st.get("padding-right"), 0)
+                    h = px(st.get("height"), 0) + px(st.get("padding-top"), 0)
+                    cur_line.append(("space", cur_x, w, h, node))
+                    cur_x += w
+                    continue
+            if isinstance(node, NavigableString):
+                tx = re.sub(r"\s+", " ", str(node).replace("\u00a0", " "))
+                if not tx.strip():
+                    continue
+                pt = default_pt
+                sz = max(8, int(round(pt2px(pt) * 0.88)))
+                w = measure(tx, sz)
+                h = sz * 1.25
+                cur_line.append(("text", cur_x, w, h, (tx.strip(), pt, "#1e1e1e", 2)))
+                cur_x += w
+            elif isinstance(node, Tag):
+                tx = self.get_text(node)
+                if not tx:
+                    continue
+                pt = self.font_pt(node, default_pt)
+                sz = max(8, int(round(pt2px(pt) * 0.88)))
+                w = measure(tx, sz)
+                h = sz * 1.25
+                cur_line.append(("text", cur_x, w, h, (tx, pt, self.color_of(node), self.font_family_of(node))))
+                cur_x += w
+        flush_line()
+
+        ycur = y
+        last_line_h = pt2px(default_pt) * 1.25
+        for line in lines:
+            line_h = max((item[3] for item in line), default=0.0)
+            if line_h <= 0:
+                line_h = last_line_h
+            else:
+                last_line_h = line_h
+            for kind, ix, iw, ih, payload in line:
+                iy = ycur + (line_h - ih)
+                if kind == "ink":
+                    for svg in payload.find_all("svg"):
+                        self.emit_svg(svg, ox=ix, oy=iy)
+                elif kind == "text":
+                    tx, pt, col, fam = payload
+                    self.emit_text(ix, iy, tx, pt, col, max(iw + 20, 60), family=fam)
+            ycur += line_h
+        return ycur - y
+
     def emit_paragraph(self, x, y, el, max_w, default_pt=11.0):
         if el is None:
             return pt2px(default_pt) * 1.25
+        pad_top = pad_bot = 0.0
+        if isinstance(el, Tag):
+            pst = parse_style(el.get("style"))
+            pad_top = px(pst.get("padding-top"), 0) + px(pst.get("margin-top"), 0)
+            pad_bot = px(pst.get("padding-bottom"), 0) + px(pst.get("margin-bottom"), 0)
+            cls = el.get("class") or []
+            if "ink-text" in cls:
+                return pad_top + self.emit_ink_flow(x, y + pad_top, [el], max_w, default_pt) + pad_bot
+            if el.find("span", class_="ink-text") or el.find("span", class_="ink-space") or el.find("span", class_="ink-linebreak"):
+                return pad_top + self.emit_ink_flow(x, y + pad_top, list(el.children), max_w, default_pt) + pad_bot
         text = self.get_text(el)
         pt = self.font_pt(el, default_pt)
         lh = pt2px(pt) * 0.88 * 1.25
         if not text:
-            return lh
-        h = self.emit_text(x, y, text, pt, self.color_of(el), max_w,
+            return pad_top + lh + pad_bot
+        h = self.emit_text(x, y + pad_top, text, pt, self.color_of(el), max_w,
                            family=self.font_family_of(el))
-        return h + 4
+        return pad_top + h + 4 + pad_bot
 
     def emit_media(self, el, x, y):
         src = el.get("src")
@@ -444,10 +545,21 @@ class Converter:
             if "outline-element" in classes:
                 st = parse_style(el.get("style"))
                 x2 = x + px(st.get("margin-left"), 0)
+                eff_w = max(60, max_w - (x2 - x))
                 ycur = y
+                inline_buf = []
                 for c in el.children:
-                    if isinstance(c, Tag):
-                        ycur = self.walk_block(c, x2, ycur, max(60, max_w - (x2 - x)), default_pt)
+                    if isinstance(c, Tag) and c.name == "span" and any(
+                        k in (c.get("class") or []) for k in ("ink-text", "ink-space", "ink-linebreak")
+                    ):
+                        inline_buf.append(c)
+                    elif isinstance(c, Tag):
+                        if inline_buf:
+                            ycur += self.emit_ink_flow(x2, ycur, inline_buf, eff_w, default_pt)
+                            inline_buf = []
+                        ycur = self.walk_block(c, x2, ycur, eff_w, default_pt)
+                if inline_buf:
+                    ycur += self.emit_ink_flow(x2, ycur, inline_buf, eff_w, default_pt)
                 return ycur
             if "container-outline" in classes:
                 self.warn("nested container-outline skipped")
@@ -463,7 +575,7 @@ class Converter:
         self.processed.add(id(cont))
         st = parse_style(cont.get("style"))
         x, y = px(st.get("left"), 0), px(st.get("top"), 0)
-        max_w = px(st.get("max-width"), 600) or 600
+        max_w = px(st.get("width"), 0) or px(st.get("max-width"), 600) or 600
         ycur = y
         for child in cont.children:
             if isinstance(child, Tag):
@@ -487,33 +599,40 @@ class Converter:
         if meta:
             self.emit_text(x, y + pt2px(20) * 1.25 + 6, meta, 10, "#767676", 1000)
 
-    def walk_strokes(self):
-        for svg in self.soup.body.find_all("svg") if self.soup.body else []:
-            st = parse_style(svg.get("style"))
-            vb = (svg.get("viewbox") or "").strip()
-            m = re.match(r"([\d.eE+-]+)\s+([\d.eE+-]+)\s+([\d.eE+-]+)\s+([\d.eE+-]+)", vb)
-            if not m:
+    def emit_svg(self, svg, ox=0.0, oy=0.0):
+        if id(svg) in self.processed_svgs:
+            return
+        self.processed_svgs.add(id(svg))
+        st = parse_style(svg.get("style"))
+        vb = (svg.get("viewbox") or "").strip()
+        m = re.match(r"([\d.eE+-]+)\s+([\d.eE+-]+)\s+([\d.eE+-]+)\s+([\d.eE+-]+)", vb)
+        if not m:
+            return
+        vbx, vby, vbw, vbh = (float(g) for g in m.groups())
+        left, top = ox + px(st.get("left")), oy + px(st.get("top"))
+        w, h = px(st.get("width")), px(st.get("height"))
+        if vbw <= 0 or vbh <= 0 or w <= 0 or h <= 0:
+            return
+        sx, sy = w / vbw, h / vbh
+        for path in svg.find_all("path"):
+            d = path.get("d") or ""
+            subpaths = parse_path(d)
+            if not subpaths:
                 continue
-            vbx, vby, vbw, vbh = (float(g) for g in m.groups())
-            left, top = px(st.get("left")), px(st.get("top"))
-            w, h = px(st.get("width")), px(st.get("height"))
-            if vbw <= 0 or vbh <= 0 or w <= 0 or h <= 0:
-                continue
-            sx, sy = w / vbw, h / vbh
-            for path in svg.find_all("path"):
-                d = path.get("d") or ""
-                pts = parse_path(d)
-                if len(pts) < 2:
+            stroke = color_to_hex(path.get("stroke") or "rgb(0,0,0)", "#000000")
+            try:
+                sw = float(path.get("stroke-width") or 10)
+            except (TypeError, ValueError):
+                sw = 10.0
+            try:
+                opac = max(1, min(100, int(round(float(path.get("opacity", "1")) * 100))))
+            except (TypeError, ValueError):
+                opac = 100
+            for pts in subpaths:
+                if not pts:
                     continue
-                stroke = color_to_hex(path.get("stroke") or "rgb(0,0,0)", "#000000")
-                try:
-                    sw = float(path.get("stroke-width") or 10)
-                except (TypeError, ValueError):
-                    sw = 10.0
-                try:
-                    opac = max(1, min(100, int(round(float(path.get("opacity", "1")) * 100))))
-                except (TypeError, ValueError):
-                    opac = 100
+                if len(pts) == 1:
+                    pts = [pts[0], (pts[0][0] + 0.1, pts[0][1] + 0.1)]
                 page = [(left + (x_ - vbx) * sx, top + (y_ - vby) * sy) for x_, y_ in pts]
                 if not all(p[0] == p[0] and p[1] == p[1] for p in page):
                     continue
@@ -531,6 +650,10 @@ class Converter:
                     "simulatePressure": False,
                 })
                 self.strokes.append(el)
+
+    def walk_strokes(self):
+        for svg in self.soup.body.find_all("svg") if self.soup.body else []:
+            self.emit_svg(svg, 0.0, 0.0)
 
     def run(self):
         self.handle_title()
